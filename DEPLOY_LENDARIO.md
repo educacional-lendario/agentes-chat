@@ -63,13 +63,19 @@ Existem duas formas prontas de integrar ferramentas externas via Composio:
 2. **Habilitar os 23 conectores nativos do Composio na loja da instância:**
    - Adicione `COMPOSIO_API_KEY=<chave>` (e opcionalmente `COMPOSIO_WEBHOOK_SECRET=<segredo>` apontando o webhook do Composio para `<PUBLIC_URL>/api/webhooks/composio`) em `/opt/agentes/.env` e rode `docker compose up -d`.
 
-## 6. Sincronização Manual com o `upstream` (quando houver mudança em `.github/workflows`)
+## 6. Atualizações do Open Source (`upstream`) e Skill Pronta
+
+Todo o processo para receber novidades do `agentes-chat/agentes-chat` sem quebrar ajustes internos está documentado passo a passo em:
+
+- **Guia completo:** [`docs/atualizacoes-upstream.md`](docs/atualizacoes-upstream.md)
+- **Skill pronta (Antigravity, Claude Code, Codex e `agentes.chat`):** [`.agents/skills/atualizar-agents-lendario/SKILL.md`](.agents/skills/atualizar-agents-lendario/SKILL.md)
+
+Resumo rápido pelo terminal usando o script determinístico da skill:
 
 ```sh
-git fetch upstream main --tags
-git checkout main
-git merge upstream/main
-bun install
-bun run typecheck
-git push origin main
+# 1. Inspecionar quantos commits novos existem no oficial e se ha risco de conflito
+bash .agents/skills/atualizar-agents-lendario/scripts/sync-upstream.sh status
+
+# 2. Criar branch chore/upstream-sync-*, fazer merge e rodar todas as validacoes locais
+bash .agents/skills/atualizar-agents-lendario/scripts/sync-upstream.sh prepare
 ```
