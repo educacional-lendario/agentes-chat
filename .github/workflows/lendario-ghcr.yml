@@ -135,6 +135,9 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
     environment:
       name: production
       url: https://agents.lendario.ai
@@ -167,6 +170,8 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
           PUBLIC_HEALTH_URL: ${{ vars.PUBLIC_HEALTH_URL }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           TARGET_SHA: ${{ steps.target.outputs.sha }}
         run: |
@@ -199,10 +204,8 @@ jobs:
             SSH_COMMON+=(-o StrictHostKeyChecking=accept-new)
           fi
 
-          scp -P "$SSH_PORT" "${SSH_COMMON[@]}" docker-compose.yml "${SSH_USER}@${DEPLOY_SSH_HOST}:/opt/agentes/docker-compose.yml.next"
-
-          ssh -p "$SSH_PORT" "${SSH_COMMON[@]}" "${SSH_USER}@${DEPLOY_SSH_HOST}" \
-            "APP_IMG='$APP_IMG' BACKUP_IMG='$BACKUP_IMG' TARGET_SHA='$TARGET_SHA' bash -s" <<'REMOTE_DEPLOY'
+          cat > deploy-remote.sh <<'REMOTE_DEPLOY'
+          #!/usr/bin/env bash
           set -euo pipefail
           cd /opt/agentes
 
@@ -210,13 +213,18 @@ jobs:
           cp -a .env ".env.prev.${STAMP}"
           cp -a docker-compose.yml "docker-compose.yml.prev.${STAMP}"
 
+          cleanup() {
+            rm -f /opt/agentes/.deploy-remote.sh /opt/agentes/docker-compose.yml.next
+            docker logout ghcr.io >/dev/null 2>&1 || true
+          }
+
           rollback() {
             echo "ERRO no deploy de ${TARGET_SHA}; restaurando versao anterior automaticamente..." >&2
             docker compose logs --no-color --tail=50 agentes >&2 || true
             cp -a ".env.prev.${STAMP}" .env
             cp -a "docker-compose.yml.prev.${STAMP}" docker-compose.yml
-            rm -f docker-compose.yml.next
             docker compose up -d --remove-orphans || true
+            cleanup
             exit 1
           }
           trap rollback ERR
@@ -224,7 +232,7 @@ jobs:
           # Aguarda caso haja pg_dump em andamento
           for _ in $(seq 1 30); do
             if [[ $(docker compose exec -T postgres psql -U agentes -d agentes -tAc \
-              "select 1 from pg_stat_activity where application_name = 'pg_dump' and datname = current_database() limit 1" 2>/dev/null || true) != "1" ]]; then
+              "select 1 from pg_stat_activity where application_name = 'pg_dump' and datname = current_database() limit 1" </dev/null 2>/dev/null || true) != "1" ]]; then
               break
             fi
             sleep 5
@@ -232,7 +240,7 @@ jobs:
 
           if grep -Eq "^COMPOSE_PROFILES=.*backup" .env; then
             echo "[1/6] Executando backup preventivo no R2..."
-            docker compose run --rm backup now
+            docker compose run --rm backup now </dev/null
           fi
 
           echo "[2/6] Atualizando referencias de imagem para ${TARGET_SHA}..."
@@ -248,9 +256,10 @@ jobs:
             printf 'AGENTES_BACKUP_IMAGE=%s\n' "$BACKUP_IMG" >> .env
           fi
 
-          echo "[3/6] Baixando imagens e rodando migracoes pre-swap..."
+          echo "[3/6] Baixando imagens do GHCR e rodando migracoes pre-swap..."
           docker compose pull
-          docker compose run --rm agentes migrate
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          docker compose run --rm agentes migrate </dev/null
 
           echo "[4/6] Aplicando novos containers..."
           docker compose up -d --remove-orphans
@@ -281,14 +290,27 @@ jobs:
               --host-token-file /home/agentes/host-computer-token
           fi
 
-          # Limpa backups antigos mantendo os 5 mais recentes e remove imagens orfas
-          ls -1t .env.prev.* 2>/dev/null | tail -n +6 | xargs -r rm -f
-          ls -1t docker-compose.yml.prev.* 2>/dev/null | tail -n +6 | xargs -r rm -f
+          cleanup
+          ls -1t .env.prev.* 2>/dev/null | tail -n +6 | xargs -r rm -f || true
+          ls -1t docker-compose.yml.prev.* 2>/dev/null | tail -n +6 | xargs -r rm -f || true
           docker image prune -f >/dev/null 2>&1 || true
+          echo "Deploy concluido com sucesso: ${TARGET_SHA}"
           REMOTE_DEPLOY
+          chmod 700 deploy-remote.sh
+
+          scp -P "$SSH_PORT" "${SSH_COMMON[@]}" docker-compose.yml "${SSH_USER}@${DEPLOY_SSH_HOST}:/opt/agentes/docker-compose.yml.next"
+          scp -P "$SSH_PORT" "${SSH_COMMON[@]}" deploy-remote.sh "${SSH_USER}@${DEPLOY_SSH_HOST}:/opt/agentes/.deploy-remote.sh"
+          rm -f deploy-remote.sh
+
+          printf '%s\n' "$GHCR_TOKEN" | ssh -p "$SSH_PORT" "${SSH_COMMON[@]}" "${SSH_USER}@${DEPLOY_SSH_HOST}" \
+            "docker login ghcr.io -u '$GHCR_USER' --password-stdin >/dev/null"
+
+          ssh -n -p "$SSH_PORT" "${SSH_COMMON[@]}" "${SSH_USER}@${DEPLOY_SSH_HOST}" \
+            "APP_IMG='$APP_IMG' BACKUP_IMG='$BACKUP_IMG' TARGET_SHA='$TARGET_SHA' bash /opt/agentes/.deploy-remote.sh"
 
           HEALTH_URL="${PUBLIC_HEALTH_URL:-https://agents.lendario.ai/api/health}"
           RESPONSE=$(curl -fsS --retry 5 --retry-delay 2 "$HEALTH_URL")
+          echo "Smoke check publico (${HEALTH_URL}): ${RESPONSE}"
           {
             echo "### Deploy em Producao Concluido"
             echo ""
