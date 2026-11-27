@@ -1,0 +1,77 @@
+name: Sync Upstream (agentes.chat)
+
+on:
+  schedule:
+    - cron: "0 11 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: lendario-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Check and open upstream sync PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Fetch upstream and open PR if ahead
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/agentes-chat/agentes-chat.git
+          git fetch upstream main --tags
+
+          BEHIND=$(git rev-list --count HEAD..upstream/main)
+          if [[ "$BEHIND" -eq 0 ]]; then
+            echo "Repositorio ja esta 100% sincronizado com upstream/main." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # GITHUB_TOKEN nao tem permissao workflows:write se upstream alterou .github/workflows/*
+          if ! git diff --quiet HEAD..upstream/main -- .github/workflows; then
+            {
+              echo "### Upstream possui ${BEHIND} commit(s) novos (incluindo mudancas em \`.github/workflows\`)"
+              echo ""
+              echo "Por seguranca do GitHub Actions, sincronize localmente com:"
+              echo "\`\`\`sh"
+              echo "git fetch upstream main --tags && git merge upstream/main && git push origin main"
+              echo "\`\`\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          BRANCH="chore/upstream-sync-$(date -u +%Y-%m-%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git merge --no-edit upstream/main
+
+          bun install
+          bun run typecheck
+
+          git push --force origin "$BRANCH"
+          LOG=$(git log --oneline origin/main..upstream/main | head -n 30)
+          COMPARE_URL="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"
+          BODY=$(printf 'Sincronizacao automatica de `%s` commit(s) novos de `agentes-chat/agentes-chat`:\n\n```\n%s\n```\n\nCompare / Abrir PR: %s' "$BEHIND" "$LOG" "$COMPARE_URL")
+          if ! gh pr view "$BRANCH" >/dev/null 2>&1; then
+            if ! gh pr create --base main --head "$BRANCH" --title "chore(upstream): sincronizar novidades oficiais do agentes.chat" --body "$BODY" 2>/dev/null; then
+              echo "### Branch \`${BRANCH}\` publicada e validada" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "Abra o Pull Request em 1 clique: ${COMPARE_URL}" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi

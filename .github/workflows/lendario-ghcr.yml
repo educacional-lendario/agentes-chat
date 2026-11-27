@@ -1,8 +1,9 @@
-name: Build and Publish GHCR (Lendario)
+name: CD - Build and Deploy (Lendario)
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
     paths:
       - "apps/**"
       - "packages/**"
@@ -15,20 +16,34 @@ on:
       - "bun.lock"
       - ".github/workflows/lendario-ghcr.yml"
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy image to production after build"
+        type: boolean
+        default: true
+      rollback_sha:
+        description: "Commit SHA already built in GHCR to roll back production without rebuilding (leave empty for normal build)"
+        type: string
+        required: false
 
 permissions:
   contents: read
-  packages: write
-
-concurrency:
-  group: lendario-ghcr-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
-  verify-and-publish:
-    name: Build linux/amd64 images to GHCR
+  build-and-push:
+    name: Build & Publish GHCR (linux/amd64)
+    if: ${{ inputs.rollback_sha == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: lendario-build-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' }}
+    outputs:
+      app_digest: ${{ steps.build_app.outputs.digest }}
+      backup_digest: ${{ steps.build_backup.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -36,7 +51,7 @@ jobs:
         with:
           bun-version-file: package.json
 
-      - name: Install and verify boundaries, migrations and types
+      - name: Verify boundaries, migrations, licenses and types
         run: |
           bun install --frozen-lockfile
           bun run check:boundaries
@@ -59,8 +74,11 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
+            type=raw,value=sha-${{ github.sha }}
+            type=semver,pattern={{version}}
 
       - name: Build and push agentes image
+        id: build_app
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -78,8 +96,11 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
+            type=raw,value=sha-${{ github.sha }}
+            type=semver,pattern={{version}}
 
       - name: Build and push backup image
+        id: build_backup
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: deploy/backup
@@ -89,3 +110,189 @@ jobs:
           labels: ${{ steps.meta_backup.outputs.labels }}
           cache-from: type=gha,scope=lendario-backup-amd64
           cache-to: type=gha,scope=lendario-backup-amd64,mode=max
+
+      - name: Write build summary
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+          APP_DIGEST: ${{ steps.build_app.outputs.digest }}
+          BACKUP_DIGEST: ${{ steps.build_backup.outputs.digest }}
+        run: |
+          {
+            echo "### Imagens publicadas no GHCR"
+            echo ""
+            echo "- **App:** \`ghcr.io/${OWNER}/agentes:sha-${SHA}\` (\`${APP_DIGEST}\`)"
+            echo "- **Backup:** \`ghcr.io/${OWNER}/backup:sha-${SHA}\` (\`${BACKUP_DIGEST}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-production:
+    name: Deploy to Production
+    needs: [build-and-push]
+    if: >-
+      !cancelled() && (
+        inputs.rollback_sha != '' ||
+        (needs.build-and-push.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.deploy))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: https://agents.lendario.ai
+    concurrency:
+      group: lendario-production-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Validate target SHA
+        id: target
+        env:
+          INPUT_ROLLBACK: ${{ inputs.rollback_sha }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          RAW="${INPUT_ROLLBACK:-$CURRENT_SHA}"
+          if [[ ! "$RAW" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::Invalid target commit SHA: $RAW"
+            exit 1
+          fi
+          echo "sha=$RAW" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+
+      - name: Deploy over SSH with backup, pre-swap migration and auto-rollback
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          PUBLIC_HEALTH_URL: ${{ vars.PUBLIC_HEALTH_URL }}
+          OWNER: ${{ github.repository_owner }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DEPLOY_SSH_HOST" || -z "$DEPLOY_SSH_KEY" ]]; then
+            {
+              echo "### CD aguardando chave de deploy no Environment \`production\`"
+              echo ""
+              echo "As imagens ja estao prontas no GHCR, mas os secrets \`DEPLOY_SSH_HOST\` e \`DEPLOY_SSH_KEY\` ainda nao foram configurados no environment \`production\`."
+              echo "Consulte o arquivo \`DEPLOY_LENDARIO.md\` para vincular a chave SSH de deploy automatico."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          SSH_USER="${DEPLOY_SSH_USER:-root}"
+          SSH_PORT="${DEPLOY_SSH_PORT:-22}"
+          APP_IMG="ghcr.io/${OWNER}/agentes:sha-${TARGET_SHA}"
+          BACKUP_IMG="ghcr.io/${OWNER}/backup:sha-${TARGET_SHA}"
+
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          SSH_COMMON=(-i ~/.ssh/deploy_key -o BatchMode=yes -o ConnectTimeout=15)
+          if [[ -n "$DEPLOY_SSH_KNOWN_HOSTS" ]]; then
+            printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+            chmod 600 ~/.ssh/known_hosts
+            SSH_COMMON+=(-o StrictHostKeyChecking=yes)
+          else
+            SSH_COMMON+=(-o StrictHostKeyChecking=accept-new)
+          fi
+
+          scp -P "$SSH_PORT" "${SSH_COMMON[@]}" docker-compose.yml "${SSH_USER}@${DEPLOY_SSH_HOST}:/opt/agentes/docker-compose.yml.next"
+
+          ssh -p "$SSH_PORT" "${SSH_COMMON[@]}" "${SSH_USER}@${DEPLOY_SSH_HOST}" \
+            "APP_IMG='$APP_IMG' BACKUP_IMG='$BACKUP_IMG' TARGET_SHA='$TARGET_SHA' bash -s" <<'REMOTE_DEPLOY'
+          set -euo pipefail
+          cd /opt/agentes
+
+          STAMP=$(date +%Y%m%d-%H%M%S)
+          cp -a .env ".env.prev.${STAMP}"
+          cp -a docker-compose.yml "docker-compose.yml.prev.${STAMP}"
+
+          rollback() {
+            echo "ERRO no deploy de ${TARGET_SHA}; restaurando versao anterior automaticamente..." >&2
+            docker compose logs --no-color --tail=50 agentes >&2 || true
+            cp -a ".env.prev.${STAMP}" .env
+            cp -a "docker-compose.yml.prev.${STAMP}" docker-compose.yml
+            rm -f docker-compose.yml.next
+            docker compose up -d --remove-orphans || true
+            exit 1
+          }
+          trap rollback ERR
+
+          # Aguarda caso haja pg_dump em andamento
+          for _ in $(seq 1 30); do
+            if [[ $(docker compose exec -T postgres psql -U agentes -d agentes -tAc \
+              "select 1 from pg_stat_activity where application_name = 'pg_dump' and datname = current_database() limit 1" 2>/dev/null || true) != "1" ]]; then
+              break
+            fi
+            sleep 5
+          done
+
+          if grep -Eq "^COMPOSE_PROFILES=.*backup" .env; then
+            echo "[1/6] Executando backup preventivo no R2..."
+            docker compose run --rm backup now
+          fi
+
+          echo "[2/6] Atualizando referencias de imagem para ${TARGET_SHA}..."
+          mv docker-compose.yml.next docker-compose.yml
+          if grep -q "^AGENTES_IMAGE=" .env; then
+            sed -i "s|^AGENTES_IMAGE=.*|AGENTES_IMAGE=${APP_IMG}|" .env
+          else
+            printf '\nAGENTES_IMAGE=%s\n' "$APP_IMG" >> .env
+          fi
+          if grep -q "^AGENTES_BACKUP_IMAGE=" .env; then
+            sed -i "s|^AGENTES_BACKUP_IMAGE=.*|AGENTES_BACKUP_IMAGE=${BACKUP_IMG}|" .env
+          else
+            printf 'AGENTES_BACKUP_IMAGE=%s\n' "$BACKUP_IMG" >> .env
+          fi
+
+          echo "[3/6] Baixando imagens e rodando migracoes pre-swap..."
+          docker compose pull
+          docker compose run --rm agentes migrate
+
+          echo "[4/6] Aplicando novos containers..."
+          docker compose up -d --remove-orphans
+
+          echo "[5/6] Verificando /api/health..."
+          HEALTHY=0
+          for _ in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+              HEALTHY=1
+              break
+            fi
+            sleep 2
+          done
+          [[ "$HEALTHY" -eq 1 ]]
+
+          trap - ERR
+
+          if [[ -d /var/www/agentes ]]; then
+            curl -fsSLo /var/www/agentes/unavailable.html http://127.0.0.1:3000/unavailable.html || true
+          fi
+
+          if id -u agentes >/dev/null 2>&1 && [[ -f /home/agentes/host-computer-token ]]; then
+            echo "[6/6] Atualizando agentes-runner local..."
+            UID_AG=$(id -u agentes)
+            curl -fsSL http://127.0.0.1:3000/api/machines/install.sh | \
+              runuser -u agentes -- env XDG_RUNTIME_DIR="/run/user/$UID_AG" sh -s -- \
+              --server http://127.0.0.1:3000 \
+              --host-token-file /home/agentes/host-computer-token
+          fi
+
+          # Limpa backups antigos mantendo os 5 mais recentes e remove imagens orfas
+          ls -1t .env.prev.* 2>/dev/null | tail -n +6 | xargs -r rm -f
+          ls -1t docker-compose.yml.prev.* 2>/dev/null | tail -n +6 | xargs -r rm -f
+          docker image prune -f >/dev/null 2>&1 || true
+          REMOTE_DEPLOY
+
+          HEALTH_URL="${PUBLIC_HEALTH_URL:-https://agents.lendario.ai/api/health}"
+          RESPONSE=$(curl -fsS --retry 5 --retry-delay 2 "$HEALTH_URL")
+          {
+            echo "### Deploy em Producao Concluido"
+            echo ""
+            echo "- **Commit implantado:** \`${TARGET_SHA}\`"
+            echo "- **Imagem ativa:** \`${APP_IMG}\`"
+            echo "- **Smoke check (\`${HEALTH_URL}\`):** \`${RESPONSE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

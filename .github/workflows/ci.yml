@@ -758,6 +758,7 @@ jobs:
     name: Release install.sh
     needs: [changes, check, test-backend, test-web, secrets, compose]
     if: >-
+      github.repository == 'agentes-chat/agentes-chat' &&
       github.ref_type == 'tag' && !cancelled() &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
@@ -783,6 +784,7 @@ jobs:
     name: Release the native packages
     needs: [changes, check, test-backend, test-web, secrets, compose, release-install]
     if: >-
+      github.repository == 'agentes-chat/agentes-chat' &&
       github.ref_type == 'tag' && !cancelled() &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
